@@ -9,5 +9,6 @@ __pycache__/
 dist/
 *.egg-info/
 *.md
+!README.md
 CORTEX_GITHUB_MVP*
 cortex_github_mvp*
