@@ -8,3 +8,6 @@ __pycache__/
 *.sqlite*
 dist/
 *.egg-info/
+*.md
+CORTEX_GITHUB_MVP*
+cortex_github_mvp*
