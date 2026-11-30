@@ -1,0 +1,4 @@
+Versioned SQLAlchemy/Alembic migrations for Cortex.
+Connection URL comes from CORTEX_DATABASE_URL / .env through cortex.config.Settings.
+Run `uv run alembic upgrade head` before starting the API or worker.
+Never rewrite an accepted/applied migration; add a revision instead.
