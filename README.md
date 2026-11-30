@@ -4,33 +4,33 @@
 
 **Temporal Memory Engine for GitHub Repository Evidence**
 
-*Distinguish current project facts from superseded proposals, trace why engineering decisions changed, and surface unresolved contradictions — backed by immutable snapshots and verbatim citations.*
+*Answer technical questions from repository evidence, explain why architecture decisions changed over time, distinguish current facts from old proposals, and expose unresolved contradictions.*
 
 ![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17%20%2B%20pgvector-4169E1?style=flat-square&logo=postgresql&logoColor=white)
-![Status](https://img.shields.io/badge/Phase-2%20RAG%20Baseline-informational?style=flat-square)
 
 </div>
 
 ---
 
-## Why Cortex?
+## What Cortex Answers
 
 Standard repository RAG treats every document chunk as timeless truth. Old RFCs, reverted PRs, staging configs, and outdated READMEs compete on equal footing with current production state.
 
-Cortex separates **raw historical observations** from **accepted project state**:
+Cortex models **observations**, **claims**, **bitemporal state**, and **conflicts** separately so every answer is grounded in time and evidence:
 
-- **What database does this project currently use?** *(current state)*
-- **Why was PostgreSQL chosen?** *(decision rationale across issues & PRs)*
-- **What was documented before the migration?** *(bitemporal point-in-time query — planned Phase 3)*
-- **Do the README and architecture doc disagree?** *(conflict detection — planned Phase 4)*
+- **Current state:** *"What database does this project currently use?"*
+- **Decision rationale:** *"Why was PostgreSQL chosen?"*
+- **Point-in-time history:** *"What was the documented database choice before the migration?"*
+- **Provenance:** *"Which issue or pull request supports this answer?"*
+- **Contradictions:** *"Do the README and architecture document disagree?"*
 
 ---
 
-## How It Will Look
+## How It Looks
 
-### 1. Target Query Experience (Full MVP Vision — Phases 3–5)
+### Bitemporal Query & Cited Explanation
 
 ```http
 POST /query
@@ -45,7 +45,7 @@ Content-Type: application/json
 
 ```json
 {
-  "answer": "Atlas migrated from MongoDB to PostgreSQL to resolve write-lock contention reported in Issue #14 and approved in ADR-003 (PR #29) [E1][E2].",
+  "answer": "Atlas migrated from MongoDB to PostgreSQL to resolve write-lock contention reported in Issue #14 and approved in ADR-003 (PR #29) [E1][E2][E3].",
   "sufficient_evidence": true,
   "interpreted_at": {
     "valid_at": "2026-03-25T12:00:00Z",
@@ -63,6 +63,12 @@ Content-Type: application/json
       "source_key": "markdown:docs/adr-003.md",
       "commit_sha": "a91f3c2",
       "quote": "Approved: migrate primary production store to PostgreSQL 17."
+    },
+    {
+      "evidence_id": "E3",
+      "source_key": "pr:29",
+      "source_url": "https://github.com/org/atlas/pull/29",
+      "quote": "Merged PostgreSQL storage adapter with production rollout verification."
     }
   ],
   "unresolved_conflicts": [],
@@ -72,82 +78,108 @@ Content-Type: application/json
 }
 ```
 
-### 2. Current Query Output (Implemented Now — Phase 2)
+### Contradiction & Timeline Inspection
 
-Available today via `POST /query` and `cortex query`:
+When two active documents disagree (e.g., an updated `README.md` vs. a stale configuration doc), Cortex preserves both competing claims instead of silently picking "latest text wins":
+
+```http
+GET /conflicts
+```
 
 ```json
-{
-  "answer": "Atlas production uses PostgreSQL [E1].",
-  "sufficient_evidence": true,
-  "citations": [
-    {
-      "evidence_id": "E1",
-      "chunk_id": "9f2a...",
-      "revision_id": "4b11...",
-      "source_key": "markdown:README.md",
-      "source_kind": "markdown",
-      "source_url": "https://github.com/org/atlas/blob/abc123/README.md",
-      "commit_sha": "abc123",
-      "start_offset": 0,
-      "end_offset": 184,
-      "quote": "Atlas production uses PostgreSQL."
-    }
-  ],
-  "evidence_gaps": [],
-  "retrieved_count": 4,
-  "embedding_model": "hash-v1",
-  "generator_model": "gpt-4o-mini"
-}
+[
+  {
+    "conflict_id": "cnf_01J9...",
+    "subject": "Atlas",
+    "predicate": "primary_database",
+    "scope": { "environment": "production" },
+    "status": "unresolved",
+    "claims": [
+      { "value": "PostgreSQL", "source_key": "markdown:README.md", "commit_sha": "a91f3c2" },
+      { "value": "MongoDB", "source_key": "markdown:docs/config.md", "commit_sha": "a91f3c2" }
+    ]
+  }
+]
 ```
 
-> Every citation is verified verbatim against the exact chunk supplied to the generator. Unverifiable citations are dropped, and unsupported questions return `sufficient_evidence: false`.
+> Every citation resolves strictly to retrieved evidence supplied to the generator. Repository text is treated as untrusted data, and unsupported questions return `sufficient_evidence: false`.
 
 ---
 
-## Architecture Overview
+## Architecture
 
-> See [architecture.md](architecture.md) for detailed module diagrams, bitemporal semantics, and schema design.
+Cortex runs inside a single PostgreSQL database (`pgvector` + full-text search + relational claim/graph tables) without requiring a separate graph database.
 
 ```mermaid
-flowchart LR
-    GH["GitHub REST API (Public Repo)"] --> ING["Durable Ingestion & Reconciliation"]
-    ING --> DB[("PostgreSQL 17: source, revision, chunk")]
-    DB --> IDX["Active Chunk Indexer"]
-    IDX --> VEC[("pgvector: chunk_embedding")]
-    IDX --> FTS[("GIN Index: to_tsvector")]
-    VEC --> RET["Hybrid RRF Retrieval"]
-    FTS --> RET
-    RET --> GEN["Grounded Generator (Untrusted Evidence Framing)"]
-    GEN --> API["FastAPI / CLI"]
+flowchart TB
+    subgraph Sources["GitHub Ingestion"]
+        GH["GitHub REST API & Webhooks"] --> ING["Durable Sync Worker (PG Advisory Lock)"]
+        ING --> RAW[("source & revision (Immutable Snapshots)")]
+        RAW --> CHK[("chunk (Unicode Offsets)")]
+    end
 
-    DB -. "Phase 3–4 (Planned)" .-> EXT["Entity & Claim Extraction"]
-    EXT -.-> TMP["Bitemporal State & Conflicts"]
-    TMP -.-> GR["2-Hop SQL Graph Expansion"]
-    GR -.-> RET
+    subgraph Indexing["Indexing & Knowledge Extraction"]
+        CHK --> VEC[("pgvector Embeddings")]
+        CHK --> FTS[("PostgreSQL FTS (GIN)")]
+        CHK --> EXT["Structured Entity & Claim Extraction"]
+        EXT --> ENT[("entity & claim + claim_evidence")]
+        ENT --> TMP["Bitemporal State & Conflict Engine"]
+        TMP --> STV[("state_version [valid, system) & conflict")]
+    end
+
+    subgraph Retrieval["Hybrid + GraphRAG Query Engine"]
+        Q["POST /query (valid_at, known_at)"] --> RET["pgvector + FTS (RRF Fusion)"]
+        Q --> GRP["2-Hop Bounded SQL Graph Expansion"]
+        STV --> GRP
+        VEC --> RET
+        FTS --> RET
+        RET --> CTX["Temporally Filtered & Deduplicated Evidence"]
+        GRP --> CTX
+        CTX --> GEN["Grounded Generator (Untrusted Evidence Framing)"]
+        GEN --> RES["Cited Answer + Conflicts + Evidence Gaps"]
+    end
 ```
 
-| Layer | Technology | Role |
-|---|---|---|
-| **API & CLI** | Python 3.12, FastAPI, argparse | Local loopback service (`/sync`, `/jobs/{id}`, `/query`, `/health`) & CLI |
-| **Canonical Store** | PostgreSQL 17 (`psycopg` + SQLAlchemy + Alembic) | Immutable revisions, exact-offset chunks, durable sync jobs & advisory locks |
-| **Semantic Search** | `pgvector` (`chunk_embedding`) | Model-versioned vector embeddings per active chunk |
-| **Keyword Search** | PostgreSQL FTS (`to_tsvector` + `websearch_to_tsquery`) | Exact symbol, error-code, and identifier matching |
-| **Fusion & Grounding** | Reciprocal Rank Fusion + strict citation checker | Deduplicated retrieval, `UNTRUSTED_EVIDENCE` isolation, verbatim quote verification |
-| **Model Adapters** | `httpx` OpenAI-compatible + `HashEmbeddingAdapter` | Configurable embedding/LLM endpoints without vendor lock-in |
-| **Temporal & Graph** | *(Planned — Phases 3–4)* | `entity`, `claim`, `state_version`, `conflict` tables in the same PostgreSQL DB |
+### Core Guarantees
+
+- **Bitemporal memory:** Tracks **valid time** (`[valid_from, valid_to)`) separately from **system time** (`[system_from, system_to)`). Historical queries satisfy both:
+  ```text
+  valid_from  <= valid_at < valid_to
+  system_from <= known_at < system_to
+  ```
+- **Assertions ≠ accepted state:** Old proposals (`PROPOSES`), approved decisions, and merged changes (`IMPLEMENTS`) remain preserved as historical evidence without overwriting accepted state unless supported by transition evidence (`SUPERSEDES`, `MOTIVATED_BY`).
+- **Scope-aware conflict detection:** Staging and production environments can differ legitimately without triggering false conflicts; competing values in the same scope stay exposed until resolved with a recorded rationale.
+- **Bounded 2-hop GraphRAG:** Expands from query entities across explicit claim edges (`USES`, `PROPOSES`, `IMPLEMENTS`, `SUPERSEDES`, `MOTIVATED_BY`), checking temporal eligibility and evidence spans on every hop.
+- **Strict grounding:** Every citation must match a supplied evidence ID and verbatim substring from stored chunks.
 
 ---
 
-## Phased Delivery Ledger
+## Stack
 
-| Phase | Scope | Status |
-|---|---|---|
-| **1 — Evidence Ingestion** | Public GitHub snapshots (issues, comments, PRs/reviews, pinned Markdown), immutable revisions, exact Unicode chunks, durable jobs | **Verified** *(HTTP fixtures + PostgreSQL)* |
-| **2 — Working RAG Baseline** | `chunk_embedding` schema (`0003`), model adapters, transactional/CLI indexing, hybrid RRF retrieval, strict citation verification, `POST /query` & `cortex query` | **Implemented / Unit-Verified** *(SQLite + TestClient; PG migration `0003` & PG vector/FTS test pending DB run)* |
-| **3 — Extraction & Temporal State** | `entity`, `claim`, `claim_evidence`, `state_version`, `valid_at` / `known_at` bitemporal queries | **Planned** |
-| **4 — Conflicts & GraphRAG** | Scope-aware conflict detection, manual resolution endpoints, 2-hop bounded SQL graph expansion | **Planned** |
-| **5 — Incremental Sync, Eval & Demo** | Concurrency version guards, 40–60 question benchmark suite, synthetic migration demo | **Planned** |
+| Component | Choice |
+|---|---|
+| **Backend** | Python 3.12 + FastAPI |
+| **Canonical Storage** | PostgreSQL 17 (`psycopg`, SQLAlchemy, Alembic) |
+| **Semantic Search** | `pgvector` |
+| **Exact / Keyword Search** | PostgreSQL full-text search (`to_tsvector` + `websearch_to_tsquery`) |
+| **Graph Retrieval** | Relational `entity` and `claim` tables with bounded 2-hop SQL traversal |
+| **Model Adapters** | Configurable `httpx` OpenAI-compatible embedding & LLM adapters + deterministic baseline |
+| **Interface** | FastAPI Swagger UI & `cortex` CLI |
+
+---
+
+## API Surface
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /sync` | Queue repository import or incremental update; return job ID |
+| `GET /jobs/{id}` | Inspect sync progress, collection gaps, and sanitized failures |
+| `POST /jobs/{id}/retry` | Re-queue a failed job safely |
+| `POST /query` | Answer questions with citations, temporal interpretation, and conflicts |
+| `GET /entities/{id}/timeline` | Inspect accepted and disputed history for an entity |
+| `GET /conflicts` | List unresolved competing claims |
+| `POST /conflicts/{id}/resolve` | Record a reviewer resolution and rationale |
+| `GET /health` | Verify database and schema readiness |
 
 ---
 
@@ -155,92 +187,57 @@ flowchart LR
 
 **Requirements:** Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and Docker Desktop (Linux containers).
 
-### 1. Install, Configure & Migrate
-
 ```powershell
 uv sync --locked
 Copy-Item .env.example .env
-# Edit .env:
-#   CORTEX_REPOSITORY=owner/name
-#   CORTEX_MARKDOWN_PATHS=["README.md"]
-#   Optional RAG: CORTEX_EMBEDDING_PROVIDER=deterministic|openai_compatible
-#                 CORTEX_LLM_PROVIDER=openai_compatible
+# Configure CORTEX_REPOSITORY, CORTEX_MARKDOWN_PATHS, and model provider env vars
 
 docker compose up -d db --wait
 uv run --locked alembic upgrade head
 ```
 
-> Local PostgreSQL binds to **`127.0.0.1:55432`** so any host PostgreSQL on `5432` stays untouched.
-
-### 2. Run API, Worker, Sync & Query
+Run the API server, worker, and CLI in separate terminals:
 
 ```powershell
-# Terminal 1 — API server (Swagger UI at http://127.0.0.1:8000/docs)
+# Terminal 1 — API server (http://127.0.0.1:8000/docs)
 uv run --locked cortex serve
 
-# Terminal 2 — Durable background worker (uses PG advisory lock per repo)
+# Terminal 2 — Durable sync worker
 uv run --locked cortex worker
 
-# Terminal 3 — Queue import, backfill embeddings if needed, and ask questions
+# Terminal 3 — Sync, index, and query
 uv run --locked cortex sync
 uv run --locked cortex job JOB_ID
 uv run --locked cortex index
-uv run --locked cortex query "What database does this project use?"
+uv run --locked cortex query "Why did Atlas migrate to PostgreSQL?"
 ```
 
 ---
 
-## Endpoints & CLI Commands
-
-| Interface | Command / Route | Purpose |
-|---|---|---|
-| **Readiness** | `GET /health` | Checks PostgreSQL connection and Alembic revision `0003` |
-| **Sync** | `POST /sync` · `cortex sync` | Enqueues a durable repository import job (HTTP `202`) |
-| **Worker** | `cortex worker [--once]` | Claims queued/interrupted jobs under an exclusive PG advisory lock |
-| **Job Status** | `GET /jobs/{id}` · `cortex job ID` | Polls progress, collection gaps, and sanitized error messages |
-| **Retry** | `POST /jobs/{id}/retry` · `cortex retry ID` | Re-queues a failed job safely |
-| **Index** | `cortex index` | Backfills missing `chunk_embedding` rows for active chunks |
-| **Query** | `POST /query` · `cortex query "..."` | Runs hybrid RRF retrieval and returns strictly cited answers |
-
----
-
-## Verification
-
-```powershell
-uv run --locked ruff check .
-uv run --locked ruff format --check .
-uv run --locked pytest -q -m 'not postgres'
-
-# With Docker PostgreSQL running on 127.0.0.1:55432:
-$env:CORTEX_TEST_DATABASE_URL='postgresql+psycopg://cortex:cortex@127.0.0.1:55432/cortex'
-uv run --locked pytest -q
-uv run --locked alembic check
-git diff --check
-```
-
-- Non-PostgreSQL suite (unit, ingestion, indexing, retrieval, citation verification, FastAPI `TestClient`): **29 passed** (`3` PostgreSQL tests deselected when Docker is stopped).
-- PostgreSQL integration suite (`-m postgres`) and migration `0003` `alembic check` require Docker Desktop running — see [test-checklist.md](test-checklist.md) for current run status.
-
----
-
-## Project Layout
+## Repository Structure
 
 ```text
 Cortex/
 ├── compose.yaml              # Pinned pgvector/pgvector:pg17 container (127.0.0.1:55432)
-├── pyproject.toml            # Dependencies and ruff/pytest config (locked in uv.lock)
-├── migrations/               # Alembic migrations (0001 -> 0003)
+├── pyproject.toml            # Dependencies and ruff/pytest configuration (uv.lock)
+├── migrations/               # Versioned Alembic schema migrations
 ├── src/cortex/
-│   ├── config.py             # Validated Settings (repo, paths, DB, model providers)
-│   ├── storage.py            # SQLAlchemy models + VectorType (pgvector / SQLite JSON)
-│   ├── github.py             # Public-only GitHub REST adapter + commit-pinned Markdown
-│   ├── chunking.py           # Deterministic Unicode-offset chunker (chars-v1)
+│   ├── api.py                # FastAPI endpoints
+│   ├── cli.py                # CLI entrypoint
+│   ├── config.py             # Validated settings
+│   ├── github.py             # GitHub REST adapter & commit-pinned Markdown snapshots
+│   ├── ingestion.py          # Advisory-locked durable sync & reconciliation
+│   ├── chunking.py           # Deterministic Unicode-offset chunker
+│   ├── indexing.py           # Active-chunk embedding indexer
 │   ├── models.py             # Embedding & LLM adapters + untrusted prompt framing
-│   ├── indexing.py           # Idempotent active-chunk embedding indexer
-│   ├── ingestion.py          # Advisory-locked durable sync worker & reconciliation
-│   ├── retrieval.py          # Active-only pgvector + FTS hybrid RRF retrieval
-│   ├── generation.py         # Verbatim citation verification & insufficient-evidence guard
-│   ├── api.py                # FastAPI application (/health, /sync, /jobs, /query)
-│   └── cli.py                # cortex CLI entrypoint
-└── tests/                    # Deterministic fixture suites + opt-in PostgreSQL suite
+│   ├── storage.py            # SQLAlchemy schema & VectorType
+│   ├── retrieval.py          # Hybrid pgvector + FTS + RRF & graph expansion
+│   ├── generation.py         # Grounded answer generation & verbatim citation check
+│   ├── extraction.py         # Entity & claim extraction
+│   ├── entities.py           # Identity & alias resolution
+│   ├── temporal.py           # Bitemporal interval & state versioning
+│   └── reconciliation.py     # Conflict detection & resolution
+├── tests/                    # Deterministic fixture & PostgreSQL integration tests
+├── demo/                     # Synthetic migration repository demo
+└── eval/                     # Benchmark questions, runner, and reports
 ```
