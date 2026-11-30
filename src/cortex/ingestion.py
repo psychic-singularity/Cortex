@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 
 from cortex.chunking import chunks
 from cortex.github import GitHub, GitHubError, Snapshot
+from cortex.indexing import index_revision_chunks
+from cortex.models import EmbeddingAdapter, ModelError
 from cortex.storage import Chunk, Revision, Source, SyncJob, now
 
 
@@ -53,7 +55,13 @@ def fingerprint(snapshot: Snapshot) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def save_snapshot(session: Session, repository: str, snapshot: Snapshot) -> bool:
+def save_snapshot(
+    session: Session,
+    repository: str,
+    snapshot: Snapshot,
+    embedder: EmbeddingAdapter | None = None,
+    embedding_batch_size: int = 32,
+) -> bool:
     source = session.scalar(
         select(Source).where(Source.repository == repository, Source.source_key == snapshot.key)
     )
@@ -95,6 +103,9 @@ def save_snapshot(session: Session, repository: str, snapshot: Snapshot) -> bool
                 text=value,
             )
         )
+    session.flush()
+    if embedder is not None:
+        index_revision_chunks(session, revision.id, embedder, batch_size=embedding_batch_size)
     source.current_revision_id = revision.id
     source.url = snapshot.url
     source.withdrawn = False
@@ -116,7 +127,13 @@ def withdraw(session: Session, source: Source):
     source.withdrawn = True
 
 
-def run_job(engine, repository: str, github: GitHub) -> str | None:
+def run_job(
+    engine,
+    repository: str,
+    github: GitHub,
+    embedder: EmbeddingAdapter | None = None,
+    embedding_batch_size: int = 32,
+) -> str | None:
     with repository_connection(engine, repository) as connection, Session(connection) as session:
         # Running jobs are orphaned only after acquiring this repository's exclusive lock.
         job = session.scalar(
@@ -157,7 +174,15 @@ def run_job(engine, repository: str, github: GitHub) -> str | None:
                 if snapshot.key in seen:
                     raise ValueError("Duplicate source in inventory; retry a stable inventory")
                 seen.add(snapshot.key)
-                job.changed += int(save_snapshot(session, repository, snapshot))
+                job.changed += int(
+                    save_snapshot(
+                        session,
+                        repository,
+                        snapshot,
+                        embedder=embedder,
+                        embedding_batch_size=embedding_batch_size,
+                    )
+                )
                 job.processed += 1
                 job.checkpoint = snapshot.key
                 session.commit()
@@ -187,7 +212,9 @@ def run_job(engine, repository: str, github: GitHub) -> str | None:
             job.status = "failed"
             # Exception messages may contain credentials, URLs, or raw repository text.
             # Only our adapter's deliberately sanitized errors are safe to persist.
-            job.error = str(exc) if isinstance(exc, GitHubError) else type(exc).__name__
+            job.error = (
+                str(exc) if isinstance(exc, (GitHubError, ModelError)) else type(exc).__name__
+            )
             job.finished_at = now()
             session.commit()
         return job_id
