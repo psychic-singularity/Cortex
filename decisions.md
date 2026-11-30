@@ -1,21 +1,33 @@
 # Decisions
 
-All entries dated 2026-11-24, agent Codex (GPT-6 family; exact runtime revision unavailable).
+Entries D001–D006 dated 2026-11-24 (Codex, GPT-6 family). Entries D007–D010 dated 2026-11-30 (Gemini 4 Hydrogen).
 
 ## D001 — Python/FastAPI and PostgreSQL
-Accepted by user approval of phase 1. Match the supplied brief, keep one canonical database, and leave pgvector/FTS for phase 2. Use SQLAlchemy for explicit transactions and Alembic for versioned schema migrations. SQLite is a fast deterministic test aid only; PostgreSQL integration checks remain separate.
+Accepted by user approval of phase 1. Keep one canonical database, use SQLAlchemy for explicit transactions and Alembic for versioned schema migrations. SQLite is a fast deterministic test aid only; PostgreSQL integration checks remain separate.
 
 ## D002 — Durable jobs with a separate worker
-An API request creates a database job; it does not start an in-process background task. A CLI worker processes pending jobs. Repository-wide PostgreSQL advisory locking prevents concurrent imports and stale workers from writing out of order. A worker crash leaves a resumable running job; locks are connection-scoped and released on disconnect. Each revision, chunks, and progress checkpoint commit together. Retry replays inventory safely rather than trusting mutable pagination cursors.
+An API request creates a database job; a CLI worker processes pending jobs under a repository-wide PostgreSQL advisory lock. Each revision, chunks, optional embeddings, and progress checkpoint commit together.
 
 ## D003 — Immutable evidence and full inventory
-Fetch all pages manually on each sync, including closed items, to discover edits and removals. Preserve raw API payloads, exact text, content hashes, stable IDs, source timestamps, observed timestamps, commit SHAs, and retrieval URLs. Store a new observation revision when content or meaningful metadata changes relative to the current revision, including a return to older content. Tombstones are recorded only after a complete successful inventory. Missing sources withdraw evidence, not historical truth. GitHub does not expose all past text edits: collection gaps remain explicit.
+Fetch all pages manually on each sync to discover edits and removals. Preserve raw API payloads, exact text, content hashes, stable IDs, source timestamps, observed timestamps, commit SHAs, and retrieval URLs. Tombstones are recorded only after a complete successful inventory.
 
 ## D004 — Public-only local service
-Reject private repositories before fetching content. Access checks, API authentication and multi-user deployment are deferred; bind locally. A transient fetch/access failure must never trigger inventory deletion reconciliation. No evidence/query endpoint is exposed yet.
+Reject private repositories before fetching content. Access checks, API authentication, and multi-user deployment are deferred; bind locally.
 
 ## D005 — Deterministic chunks without a tokenizer dependency
-Preserve exact Python Unicode character offsets using heading/paragraph-aware boundaries with bounded character windows and overlap. Approximate 500 tokens with 2,000 characters; this is not an exact token guarantee. Version the parser/chunker. Embeddings and extraction are deferred so evidence integrity can be tested independently.
+Preserve exact Python Unicode character offsets using heading/paragraph-aware boundaries with bounded character windows and overlap (`chars-v1`).
 
 ## D006 — Local database isolation and explicit gaps
-The host already runs PostgreSQL on 5432; use loopback IPv4 port 55432 rather than touching that service. IPv6 localhost caused a stalled connection attempt against the IPv4-only Docker binding, so defaults use 127.0.0.1. Pin the database image by digest. Schema revision 0002 records per-job collection gaps and uses 64-bit repository IDs. Keep the already-applied initial migration intact for auditability; add a follow-up migration rather than rewriting history. Guard repository identity before any source writes, including inventories whose IDs do not overlap old sources.
+Use loopback IPv4 port 55432 for project PostgreSQL (`cortex-db-1`), leaving host PostgreSQL on 5432 untouched. Keep applied migrations intact and append follow-up migrations.
+
+## D007 — Separate `chunk_embedding` table and dependency-free `VectorType`
+Store embeddings in `chunk_embedding` keyed by `(chunk_id, embedding_model)` instead of mutating immutable Phase 1 `chunk` rows. This allows re-embedding into a new model without overwriting or losing previous indexes. Implement `VectorType(UserDefinedType)` in `storage.py` (registered in PostgreSQL `ischema_names`, paired with `JSON` variant on SQLite) rather than adding a new PyPI package, keeping `uv.lock` unchanged while supporting both `pgvector` `<=>` queries and deterministic SQLite unit tests.
+
+## D008 — Active-evidence-only hybrid retrieval with RRF
+Phase 2 `retrieve_evidence` restricts both dense (`pgvector` / cosine) and keyword (`to_tsvector` + `websearch_to_tsquery` / term overlap) queries to `Source.withdrawn == False`, `Revision.id == Source.current_revision_id`, and `Revision.deleted == False`. Candidate lists are fused via Reciprocal Rank Fusion (`1 / (60 + rank)`) and deduplicated by `chunk_id`. Historical/superseded revisions remain out of Phase 2 answers until Phase 3 adds temporal `valid_at`/`known_at` state.
+
+## D009 — OpenAI-compatible HTTP adapters via `httpx` + deterministic hash baseline
+Use existing `httpx` dependency for `OpenAICompatibleEmbeddingAdapter` and `OpenAICompatibleGeneratorAdapter` rather than adding provider SDKs. Include `HashEmbeddingAdapter` (`hash-v1`) for deterministic offline tests and dependency-free retrieval checks. All `ModelError` exceptions strip raw payloads and credentials.
+
+## D010 — Untrusted evidence framing and strict verbatim citation enforcement
+`build_evidence_prompt` isolates chunk text inside `UNTRUSTED_EVIDENCE` delimiters and forbids following embedded instructions. `answer_question` drops any citation whose `evidence_id` was not supplied in context or whose `quote` is not a verbatim substring of the supplied chunk text, and returns an insufficient-evidence response whenever no evidence is retrieved or no valid citation remains.

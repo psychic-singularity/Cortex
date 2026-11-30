@@ -1,11 +1,10 @@
-# Rollback — phase 1
+# Rollback
 
-Baseline: directory was empty and not a Git repository. No pre-existing implementation to restore. Do not erase unrelated user files or database volumes.
+Baseline: Phase 1 was committed at `7ea976c`; Phase 2 adds commits on `main` (`550f289`, `364ea80`, `c46e174`, and the final API/docs commit).
 
-- Before accepting: inspect `git diff` and `git status --short`. New files have intent-to-add entries so every implementation line appears in the diff; their contents are not staged. No commits are created automatically. Review application changes with `git diff -- src/cortex/ migrations/ tests/` and dependency changes with `git diff -- pyproject.toml uv.lock`.
-- After a reviewed commit: revert that specific commit with `git revert <commit>`. No commit ID exists yet.
-- For schema rollback in a disposable development database: stop API/worker, back up evidence first, then `uv run alembic downgrade base`. This drops phase 1 tables and must not be used on valued evidence without a backup.
+- After a reviewed commit: revert that specific commit with `git revert <commit>`.
+- For Phase 2 schema rollback (`0003 -> 0002`) in a database without losing Phase 1 evidence: stop API/worker, back up the database first, then `uv run --locked alembic downgrade 0002`. This drops `chunk_embedding` and `ix_chunk_fts` while preserving `source`, `revision`, `chunk`, and `sync_job`.
+- For full schema rollback in a disposable development database: `uv run --locked alembic downgrade base`. This drops all tables and must not be used on valued evidence without a backup.
 - Key implementation paths: `src/cortex/`, `migrations/`, `pyproject.toml`, `uv.lock`, `compose.yaml`, `tests/`.
 - Keep `.env` and tokens out of diffs/backups. Do not use `docker compose down -v` as a routine rollback.
-- Verify rollback by checking `uv run alembic current`, restoring a database backup if needed, and running the tests for the restored application version.
-- Actual verification: full migration rollback and re-upgrade passed in isolated `cortex_migration_check`, then that disposable database was removed. Canonical database remains at 0002.
+- Verify rollback by checking `uv run --locked alembic current` and running the tests for the restored application version.

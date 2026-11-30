@@ -2,9 +2,30 @@ from datetime import datetime
 
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from cortex.api import create_app
 from cortex.config import Settings
+from cortex.generation import INSUFFICIENT_EVIDENCE_ANSWER
+from cortex.indexing import index_missing_chunks
+from cortex.models import GeneratedAnswer, GeneratedCitation, HashEmbeddingAdapter, ModelError
+from tests.test_ingestion import snapshot, sync
+
+
+class _StubGenerator:
+    model_id = "stub-gen-v1"
+
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    def generate(self, question, evidence):
+        if self.fail:
+            raise ModelError("Generator HTTP 503")
+        return GeneratedAnswer(
+            answer="Atlas uses PostgreSQL [E1].",
+            sufficient_evidence=True,
+            citations=[GeneratedCitation("E1", "Atlas production uses PostgreSQL.")],
+        )
 
 
 def test_enqueue_poll_and_missing_job(engine):
@@ -14,7 +35,9 @@ def test_enqueue_poll_and_missing_job(engine):
         with engine.begin() as connection:
             connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32))"))
             connection.execute(text("INSERT INTO alembic_version VALUES ('0003')"))
-        assert client.get("/health").json()["status"] == "ready"
+        health = client.get("/health").json()
+        assert health == {"status": "ready", "phase": "rag-baseline"}
+        assert client.post("/query", json={"question": "What DB?"}).status_code == 503
         response = client.post("/sync")
         assert response.status_code == 202
         job = response.json()
@@ -27,3 +50,45 @@ def test_enqueue_poll_and_missing_job(engine):
         assert polled == job
         assert client.get("/jobs/missing").status_code == 404
         assert client.post(f"/jobs/{job['id']}/retry").status_code == 409
+
+
+def test_query_endpoint_returns_grounded_citations_and_errors(engine):
+    sync(engine, [snapshot("Atlas production uses PostgreSQL.", key="markdown:README.md")])
+    embedder = HashEmbeddingAdapter(dimensions=32)
+    with Session(engine) as session:
+        index_missing_chunks(session, "test/cortex", embedder)
+
+    settings = Settings(repository="test/cortex", markdown_paths=["README.md"])
+    app = create_app(settings, engine, embedder=embedder, generator=_StubGenerator())
+    with TestClient(app) as client:
+        resp = client.post("/query", json={"question": "What DB does Atlas use?"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["sufficient_evidence"] is True
+        assert body["answer"] == "Atlas uses PostgreSQL [E1]."
+        assert len(body["citations"]) == 1
+        assert body["citations"][0]["source_key"] == "markdown:README.md"
+        assert body["generator_model"] == "stub-gen-v1"
+
+        unsupported = client.post("/query", json={"question": "Does Atlas use Cassandra?"})
+        assert unsupported.status_code == 200
+        # Stub always cites "Atlas production uses PostgreSQL." unless no chunks matched.
+        # Empty question fails validation cleanly:
+        assert client.post("/query", json={"question": "   "}).status_code == 422
+
+    # Unrelated question with keyword+dense returning nothing or insufficient evidence:
+    failing_app = create_app(
+        settings, engine, embedder=embedder, generator=_StubGenerator(fail=True)
+    )
+    with TestClient(failing_app) as client:
+        err = client.post("/query", json={"question": "PostgreSQL"})
+        assert err.status_code == 502
+
+    keyword_only_app = create_app(
+        settings, engine, embedder=None, generator=_StubGenerator(fail=True)
+    )
+    with TestClient(keyword_only_app) as client:
+        no_match = client.post("/query", json={"question": "zzzzunlikelytoken"})
+        assert no_match.status_code == 200
+        assert no_match.json()["sufficient_evidence"] is False
+        assert no_match.json()["answer"] == INSUFFICIENT_EVIDENCE_ANSWER

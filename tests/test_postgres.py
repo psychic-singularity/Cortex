@@ -4,9 +4,12 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from cortex.indexing import index_missing_chunks
 from cortex.ingestion import WorkerBusy, repository_connection
+from cortex.models import HashEmbeddingAdapter
+from cortex.retrieval import retrieve_evidence
 from cortex.storage import Base, Revision, database
-from tests.test_ingestion import counts, snapshot, sync
+from tests.test_ingestion import REPO, counts, snapshot, sync
 
 pytestmark = pytest.mark.postgres
 
@@ -19,6 +22,7 @@ def postgres():
     engine = database(url)
     # Never drop canonical evidence: this suite uses its own dedicated test schema.
     with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector")
         connection.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS cortex_test")
     test_engine = engine.execution_options(schema_translate_map={None: "cortex_test"})
     Base.metadata.drop_all(test_engine)
@@ -58,3 +62,40 @@ def test_real_postgres_partial_import_and_retry(postgres):
         retry_job(session, job.id, "test/cortex")
     run_job(postgres, "test/cortex", Inventory([snapshot("Edit")]))
     assert counts(postgres) == (2, 4)
+
+
+def test_real_postgres_pgvector_and_fts(postgres):
+    sync(
+        postgres,
+        [
+            snapshot(
+                "Atlas production uses PostgreSQL 17 with pgvector.", key="markdown:README.md"
+            ),
+            snapshot("Temporary draft note about MongoDB.", key="issue:9"),
+        ],
+    )
+    # Withdraw issue:9 and verify neither pgvector nor FTS surfaces it.
+    sync(
+        postgres,
+        [
+            snapshot(
+                "Atlas production uses PostgreSQL 17 with pgvector.",
+                key="markdown:README.md",
+            )
+        ],
+    )
+    embedder = HashEmbeddingAdapter(model_id="hash-v1", dimensions=32)
+    with Session(postgres) as session:
+        assert index_missing_chunks(session, REPO, embedder) == 1
+        result = retrieve_evidence(
+            session,
+            REPO,
+            "PostgreSQL pgvector",
+            embedder=embedder,
+            top_k=5,
+        )
+        assert len(result.candidates) == 1
+        candidate = result.candidates[0]
+        assert candidate.source_key == "markdown:README.md"
+        assert set(candidate.methods) == {"dense", "keyword"}
+        assert candidate.dense_score is not None and candidate.keyword_score is not None

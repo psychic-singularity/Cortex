@@ -4,12 +4,13 @@ import time
 
 import uvicorn
 
-from cortex.api import JobView, create_app
+from cortex.api import JobView, QueryView, create_app
 from cortex.config import Settings
+from cortex.generation import answer_question
 from cortex.github import GitHub
 from cortex.indexing import index_missing_chunks
 from cortex.ingestion import WorkerBusy, enqueue, retry_job, run_job
-from cortex.models import build_embedder
+from cortex.models import ModelError, build_embedder, build_generator
 from cortex.storage import SyncJob, database, sessions
 
 
@@ -20,10 +21,13 @@ def _close_if_supported(resource) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Cortex public GitHub evidence ingestion")
+    parser = argparse.ArgumentParser(description="Cortex GitHub evidence memory engine")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("sync", help="Queue an import; run worker separately")
     commands.add_parser("index", help="Generate missing embeddings for active chunks")
+    query_cmd = commands.add_parser("query", help="Answer a question from indexed evidence")
+    query_cmd.add_argument("question")
+    query_cmd.add_argument("--top-k", type=int, default=None)
     worker = commands.add_parser("worker", help="Process durable jobs")
     worker.add_argument("--once", action="store_true", help="Process at most one job, then exit")
     for name in ("job", "retry"):
@@ -37,6 +41,29 @@ def main():
     factory = sessions(engine)
     if args.command == "serve":
         uvicorn.run(create_app(settings, engine), host="127.0.0.1", port=args.port)
+        return
+    if args.command == "query":
+        embedder = build_embedder(settings)
+        generator = build_generator(settings)
+        if generator is None:
+            _close_if_supported(embedder)
+            raise SystemExit("Configure CORTEX_LLM_PROVIDER before querying")
+        try:
+            with factory() as session:
+                result = answer_question(
+                    session=session,
+                    repository=settings.repository,
+                    question=args.question,
+                    generator=generator,
+                    embedder=embedder,
+                    top_k=args.top_k or settings.retrieval_top_k,
+                )
+            print(json.dumps(QueryView.model_validate(result).model_dump(mode="json"), indent=2))
+        except (ModelError, ValueError) as exc:
+            raise SystemExit(str(exc)) from None
+        finally:
+            _close_if_supported(embedder)
+            _close_if_supported(generator)
         return
     if args.command == "index":
         embedder = build_embedder(settings)

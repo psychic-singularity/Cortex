@@ -1,29 +1,33 @@
 # Verification checklist
 
-Actual results: 2026-11-24. Python 3.12.9, PostgreSQL 17.12; exact dependency versions in uv.lock.
+Actual results: 2026-11-30 (Phase 2). Python 3.12+, `uv.lock` unchanged.
 
 | Command | Expected result | Actual |
 |---|---|---|
-| `uv sync --locked` | Locked dependencies install | PASS, 35 packages checked |
-| `uv run ruff check .` | No lint errors | PASS |
-| `uv run ruff format --check .` | No formatting changes needed | PASS, 26 Python files |
-| `$env:CORTEX_TEST_DATABASE_URL='postgresql+psycopg://cortex:cortex@127.0.0.1:55432/cortex'; uv run pytest -q` | All fixture and PostgreSQL tests pass | PASS, 19 tests, 1 upstream warning |
-| `docker compose up -d db`; `docker compose ps` | PostgreSQL ready | PASS, cortex-db-1 healthy on 55432 |
-| `uv run alembic upgrade head`; `uv run alembic current` | Schema applied | PASS, 0002 (head) |
-| `uv run alembic check` | No schema drift | PASS, no new upgrade operations |
-| `uv run pytest -q -m postgres` with test URL set | Real PostgreSQL persistence/locking checks pass | PASS, 2 tests |
-| `uv run cortex --help` | CLI commands listed | PASS |
+| `uv run --locked ruff check .` | No lint errors | PASS |
+| `uv run --locked ruff format --check .` | No formatting changes needed | PASS |
+| `uv run --locked pytest -q -m 'not postgres'` | All non-Postgres unit/fixture/API tests pass | PASS (see run output in session; 3 PG tests deselected) |
+| `uv run --locked cortex --help` | CLI commands (`sync`, `index`, `query`, `worker`, `job`, `retry`, `serve`) listed | PASS |
 | `git diff --check` | No whitespace errors | PASS |
+| `docker compose up -d db --wait` | PostgreSQL ready | NOT RUN (Docker Desktop daemon not running) |
+| `uv run --locked alembic upgrade head` | Apply `0003` | NOT RUN (Docker Desktop daemon not running) |
+| `uv run --locked alembic check` | No schema drift on `0003` | NOT RUN (Docker Desktop daemon not running) |
+| `$env:CORTEX_TEST_DATABASE_URL='...'; uv run --locked pytest -q -m postgres` | Real PostgreSQL persistence, locking, `pgvector`, and FTS pass | NOT RUN (Docker Desktop daemon not running) |
 
-Behavior checks: repeated sync creates no duplicate revisions/chunks; edits and reverted text create revisions; exact offsets survive Unicode; failed partial inventory never tombstones; successful deletion creates a tombstone; retries retain progress; API pagination and rate-limit handling; private repository rejected; pinned Markdown and PR review data; API readiness and job polling.
+## Behavior checks verified with deterministic fixtures
+- Settings validation for embedding/LLM providers, dimensions, and http(s) URLs.
+- `HashEmbeddingAdapter` determinism and L2 normalization; `OpenAICompatibleEmbeddingAdapter` and `OpenAICompatibleGeneratorAdapter` HTTP handling and credential-safe `ModelError` sanitization.
+- Active-chunk indexing idempotency, skipping withdrawn/deleted/superseded chunks, multi-model coexistence, and transactional rollback on embedding mismatch inside `run_job`.
+- Hybrid RRF retrieval deduplication, active-only filtering, keyword-only fallback, and missing-embedding gap reporting.
+- Grounded generation rejecting fabricated `evidence_id`s, non-verbatim quotes, and returning insufficient-evidence responses when unsupported or when retrieval is empty.
+- FastAPI `GET /health` (`0003` + `rag-baseline`), `POST /query` (200 grounded, 200 insufficient evidence, 422 blank question, 502 sanitized `ModelError`, 503 unconfigured generator).
 
-Also verified repository replacement with disjoint source IDs, explicit missing-file gaps, transport retry sanitization, orphaned running jobs, per-revision atomic rollback, and Markdown deduplication across repository-head changes.
-
-## Additional checks actually run
-- Isolated migration database `cortex_migration_check`: upgrade head → check → downgrade base → upgrade head → current. All succeeded; database removed afterwards. Canonical evidence tables were not downgraded.
-- Started the real CLI HTTP server on port 8011, polled `GET /health`, received `{"status":"ready","phase":"ingestion"}`, then terminated that server. Only the Docker database is left running.
-- TestClient emits an upstream Starlette deprecation warning about httpx. It does not fail the suite; no warning filters were added. Keep this visible for a separate dependency update.
-- No live GitHub import or model-quality evaluation has been run. These are not covered by the passing fixture suite.
-
-## Reproduce rollback check safely
-Use a new disposable database and point CORTEX_DATABASE_URL at it before running downgrade. See rollback.md; never use the canonical database for destructive verification.
+## Pending PostgreSQL verification
+Run once Docker Desktop is started:
+```powershell
+docker compose up -d db --wait
+uv run --locked alembic upgrade head
+uv run --locked alembic check
+$env:CORTEX_TEST_DATABASE_URL='postgresql+psycopg://cortex:cortex@127.0.0.1:55432/cortex'
+uv run --locked pytest -q
+```
