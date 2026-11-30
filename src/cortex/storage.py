@@ -13,7 +13,40 @@ from sqlalchemy import (
     UniqueConstraint,
     create_engine,
 )
+from sqlalchemy.dialects.postgresql.base import ischema_names
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.types import UserDefinedType
+
+
+class VectorType(UserDefinedType):
+    """pgvector column type for PostgreSQL; paired with JSON variant in SQLite tests."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **kw) -> str:
+        return "vector"
+
+    def bind_processor(self, dialect):
+        def process(value):
+            if value is None:
+                return None
+            return "[" + ",".join(str(float(x)) for x in value) + "]"
+
+        return process
+
+    def result_processor(self, dialect, coltype):
+        def process(value):
+            if value is None:
+                return None
+            if isinstance(value, str):
+                inner = value.strip()[1:-1].strip()
+                return [float(x) for x in inner.split(",")] if inner else []
+            return [float(x) for x in value]
+
+        return process
+
+
+ischema_names.setdefault("vector", VectorType)
 
 
 def now() -> datetime:
@@ -66,6 +99,17 @@ class Chunk(Base):
     end_offset: Mapped[int] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
     chunker_version: Mapped[str] = mapped_column(String(40), default="chars-v1")
+
+
+class ChunkEmbedding(Base):
+    __tablename__ = "chunk_embedding"
+    __table_args__ = (UniqueConstraint("chunk_id", "embedding_model"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=identifier)
+    chunk_id: Mapped[str] = mapped_column(ForeignKey("chunk.id"), index=True)
+    embedding_model: Mapped[str] = mapped_column(String(128), index=True)
+    dimensions: Mapped[int] = mapped_column(Integer)
+    embedding: Mapped[list[float]] = mapped_column(VectorType().with_variant(JSON(), "sqlite"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class SyncJob(Base):

@@ -13,7 +13,7 @@ def test_enqueue_poll_and_missing_job(engine):
         assert client.get("/health").status_code == 503
         with engine.begin() as connection:
             connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32))"))
-            connection.execute(text("INSERT INTO alembic_version VALUES ('0002')"))
+            connection.execute(text("INSERT INTO alembic_version VALUES ('0003')"))
         assert client.get("/health").json()["status"] == "ready"
         response = client.post("/sync")
         assert response.status_code == 202
