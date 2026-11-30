@@ -57,9 +57,13 @@ class GeneratorAdapter(Protocol):
     def generate(self, question: str, evidence: Sequence[EvidenceItem]) -> GeneratedAnswer: ...
 
 
+def tokenize_terms(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", text.lower())
+
+
 def _hash_tokens(text: str) -> list[str]:
     lowered = text.lower()
-    words = re.findall(r"[a-z0-9_.-]+", lowered)
+    words = tokenize_terms(lowered)
     trigrams = [
         lowered[i : i + 3] for i in range(max(0, len(lowered) - 2)) if lowered[i : i + 3].strip()
     ]
