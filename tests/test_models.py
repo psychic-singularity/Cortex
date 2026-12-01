@@ -18,8 +18,20 @@ from cortex.models import (
     build_embedder,
     build_evidence_prompt,
     build_generator,
+    parse_generated_json,
 )
 from cortex.storage import Chunk, ChunkEmbedding, Revision, Source
+
+
+@pytest.mark.parametrize("entry", [None, "E1", {}, {"evidence_id": "E2", "quote": 1}])
+def test_malformed_citation_entries_are_not_silently_discarded(entry):
+    payload = {
+        "sufficient_evidence": True,
+        "answer": "PostgreSQL [E1].",
+        "citations": [{"evidence_id": "E1", "quote": "PostgreSQL"}, entry],
+    }
+    with pytest.raises(ModelError, match="Generator citation entry invalid"):
+        parse_generated_json(json.dumps(payload))
 
 
 def test_settings_validation_and_adapter_builders():

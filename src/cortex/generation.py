@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
@@ -8,6 +9,16 @@ from cortex.retrieval import RetrievedCandidate, retrieve_evidence
 INSUFFICIENT_EVIDENCE_ANSWER = (
     "Insufficient evidence in the indexed repository snapshots to answer this question."
 )
+
+
+def _answer_references(answer: str) -> set[str] | None:
+    """Reserve [E...] for canonical citations; reject grouped or truncated markers."""
+    references: set[str] = set()
+    for marker in re.finditer(r"\[[Ee][^\]\n]*(?:\]|(?=\n|$))", answer):
+        if re.fullmatch(r"\[E[1-9][0-9]*\]", marker.group()) is None:
+            return None
+        references.add(marker.group()[1:-1])
+    return references
 
 
 @dataclass(frozen=True)
@@ -93,13 +104,16 @@ def answer_question(
 
     verified_citations: list[Citation] = []
     seen_citations: set[tuple[str, str]] = set()
+    invalid_citation = False
     for raw_citation in generated.citations:
         matched = by_id.get(raw_citation.evidence_id)
         if matched is None:
+            invalid_citation = True
             continue
         item, candidate = matched
         quote = raw_citation.quote.strip()
         if not quote or quote not in item.text:
+            invalid_citation = True
             continue
         dedupe_key = (candidate.chunk_id, quote)
         if dedupe_key in seen_citations:
@@ -120,7 +134,16 @@ def answer_question(
             )
         )
 
-    sufficient = bool(generated.sufficient_evidence and verified_citations and generated.answer)
+    # One valid quote must not mask a bad reference elsewhere in the answer.
+    references = _answer_references(generated.answer)
+    citation_ids = {citation.evidence_id for citation in verified_citations}
+    sufficient = bool(
+        generated.sufficient_evidence
+        and generated.answer.strip()
+        and citation_ids
+        and not invalid_citation
+        and references == citation_ids
+    )
     answer = generated.answer if sufficient else INSUFFICIENT_EVIDENCE_ANSWER
     return QueryResult(
         answer=answer,

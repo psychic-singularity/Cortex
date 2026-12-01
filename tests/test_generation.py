@@ -1,3 +1,4 @@
+import pytest
 from sqlalchemy.orm import Session
 
 from cortex.generation import INSUFFICIENT_EVIDENCE_ANSWER, answer_question
@@ -37,8 +38,7 @@ def test_answer_question_enforces_valid_verbatim_citations(engine):
                 sufficient_evidence=True,
                 citations=[
                     GeneratedCitation("E1", "Atlas migrated to PostgreSQL in PR #12"),
-                    GeneratedCitation("E999", "fabricated source"),
-                    GeneratedCitation("E1", "nonexistent quote not in chunk"),
+                    GeneratedCitation("E1", "Atlas migrated to PostgreSQL in PR #12"),
                 ],
             )
         )
@@ -48,6 +48,67 @@ def test_answer_question_enforces_valid_verbatim_citations(engine):
         assert len(res.citations) == 1
         assert res.citations[0].source_key == "pr:12"
         assert res.citations[0].quote == "Atlas migrated to PostgreSQL in PR #12"
+
+
+@pytest.mark.parametrize(
+    ("answer", "citations"),
+    [
+        ("PostgreSQL.", [GeneratedCitation("E1", "PostgreSQL")]),
+        ("PostgreSQL [E1][E999].", [GeneratedCitation("E1", "PostgreSQL")]),
+        ("PostgreSQL [E2].", [GeneratedCitation("E1", "PostgreSQL")]),
+        ("PostgreSQL [E1, E2].", [GeneratedCitation("E1", "PostgreSQL")]),
+        ("PostgreSQL [E1][e2].", [GeneratedCitation("E1", "PostgreSQL")]),
+        ("PostgreSQL [E1][E2", [GeneratedCitation("E1", "PostgreSQL")]),
+        ("PostgreSQL [E01].", [GeneratedCitation("E1", "PostgreSQL")]),
+        ("   ", [GeneratedCitation("E1", "PostgreSQL")]),
+        (
+            "PostgreSQL [E1].",
+            [GeneratedCitation("E1", "PostgreSQL"), GeneratedCitation("E999", "PostgreSQL")],
+        ),
+        (
+            "PostgreSQL [E1].",
+            [GeneratedCitation("E1", "PostgreSQL"), GeneratedCitation("E1", "SQLite")],
+        ),
+    ],
+)
+def test_inconsistent_citations_fail_closed(engine, answer, citations):
+    sync(engine, [snapshot("Atlas uses PostgreSQL.")])
+    with Session(engine) as session:
+        result = answer_question(
+            session, REPO, "PostgreSQL", FakeGenerator(GeneratedAnswer(answer, True, citations))
+        )
+    assert not result.sufficient_evidence
+    assert result.answer == INSUFFICIENT_EVIDENCE_ANSWER
+    assert result.citations == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "sufficient"),
+    [("Atlas uses PostgreSQL [E1][E2], with evidence [E1].", True), ("Atlas [E1].", False)],
+)
+def test_citation_list_matches_references_in_both_directions(engine, answer, sufficient):
+    sync(engine, [snapshot("Atlas uses PostgreSQL."), snapshot("PostgreSQL stores Atlas.", "pr:2")])
+
+    class Generator:
+        model_id = "fixture"
+
+        def generate(self, question, evidence):
+            return GeneratedAnswer(
+                answer,
+                True,
+                [GeneratedCitation(item.evidence_id, item.text) for item in evidence]
+                + [GeneratedCitation("E1", "PostgreSQL")],
+            )
+
+    with Session(engine) as session:
+        result = answer_question(session, REPO, "PostgreSQL", Generator())
+    assert result.sufficient_evidence is sufficient
+    if sufficient:
+        assert {citation.evidence_id for citation in result.citations} == {"E1", "E2"}
+        assert len(result.citations) == 3
+    else:
+        assert result.answer == INSUFFICIENT_EVIDENCE_ANSWER
+        assert result.citations == []
 
 
 def test_answer_question_rejects_ungrounded_or_empty_retrieval(engine):

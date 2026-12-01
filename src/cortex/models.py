@@ -106,6 +106,9 @@ def build_evidence_prompt(question: str, evidence: Sequence[EvidenceItem]) -> li
         "Rules:\n"
         "- Only state facts directly supported by the supplied evidence.\n"
         "- Every citation must use an exact evidence_id from the context and a verbatim quote.\n"
+        "- Cite supported statements inline using [E1] or adjacent markers [E1][E2]. "
+        "Do not group IDs inside one marker. Every inline ID must have a citation entry, "
+        "and every citation entry must be referenced inline.\n"
         "- If the evidence cannot support a complete answer, set sufficient_evidence to false, "
         'answer "Insufficient evidence in the indexed repository snapshots.", '
         "and return only directly relevant citations if any."
@@ -145,11 +148,12 @@ def parse_generated_json(raw_content: str) -> GeneratedAnswer:
     citations: list[GeneratedCitation] = []
     for entry in citations_raw:
         if not isinstance(entry, dict):
-            continue
+            raise ModelError("Generator citation entry invalid")
         eid = entry.get("evidence_id")
         quote = entry.get("quote", "")
-        if isinstance(eid, str) and isinstance(quote, str) and eid.strip():
-            citations.append(GeneratedCitation(evidence_id=eid.strip(), quote=quote))
+        if not isinstance(eid, str) or not isinstance(quote, str) or not eid.strip():
+            raise ModelError("Generator citation entry invalid")
+        citations.append(GeneratedCitation(evidence_id=eid.strip(), quote=quote))
     return GeneratedAnswer(
         answer=answer.strip(),
         sufficient_evidence=sufficient,
