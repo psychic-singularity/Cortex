@@ -49,20 +49,34 @@ def test_postgres_migration_lifecycle_preserves_evidence():
         alembic("upgrade", "0002")
         assert sync(engine, [snapshot("Evidence before embedding migration")]).status == "succeeded"
         evidence_counts = counts(engine)
+        alembic("upgrade", "0003")
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO chunk_embedding "
+                    "(id, chunk_id, embedding_model, dimensions, embedding, created_at) "
+                    "SELECT 'legacy', id, 'legacy-model', 8, '[1,1,1,1,1,1,1,1]', now() "
+                    "FROM chunk LIMIT 1"
+                )
+            )
         alembic("upgrade", "head")
         alembic("check")
         assert counts(engine) == evidence_counts
         with engine.connect() as connection:
-            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0003"
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0004"
             assert connection.scalar(text("SELECT to_regclass('ix_chunk_fts')")) is not None
             assert connection.scalar(
                 text("SELECT extname FROM pg_extension WHERE extname='vector'")
             )
+            assert connection.scalar(text("SELECT count(*) FROM embedding_index")) == 0
+            assert connection.scalar(text("SELECT count(*) FROM chunk_embedding")) == 1
         assert "chunk_embedding" in inspect(engine).get_table_names()
+        assert "embedding_index" in inspect(engine).get_table_names()
         alembic("upgrade", "head")  # Re-running migration must be harmless.
         alembic("downgrade", "0002")
         assert counts(engine) == evidence_counts
         assert "chunk_embedding" not in inspect(engine).get_table_names()
+        assert "embedding_index" not in inspect(engine).get_table_names()
         with engine.connect() as connection:
             assert connection.scalar(text("SELECT to_regclass('ix_chunk_fts')")) is None
         alembic("upgrade", "head")

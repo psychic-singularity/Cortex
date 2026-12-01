@@ -112,6 +112,13 @@ class ChunkEmbedding(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class EmbeddingIndex(Base):
+    __tablename__ = "embedding_index"
+    embedding_model: Mapped[str] = mapped_column(String(128), primary_key=True)
+    dimensions: Mapped[int] = mapped_column(Integer)
+    identity: Mapped[str] = mapped_column(String(64))
+
+
 class SyncJob(Base):
     __tablename__ = "sync_job"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=identifier)

@@ -1,14 +1,14 @@
 import os
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from cortex.indexing import index_missing_chunks
 from cortex.ingestion import WorkerBusy, repository_connection
-from cortex.models import HashEmbeddingAdapter
+from cortex.models import HashEmbeddingAdapter, ModelError
 from cortex.retrieval import retrieve_evidence
-from cortex.storage import Base, Revision, database
+from cortex.storage import Base, ChunkEmbedding, Revision, database
 from tests.test_ingestion import REPO, counts, snapshot, sync
 
 pytestmark = pytest.mark.postgres
@@ -99,3 +99,23 @@ def test_real_postgres_pgvector_and_fts(postgres):
         assert candidate.source_key == "markdown:README.md"
         assert set(candidate.methods) == {"dense", "keyword"}
         assert candidate.dense_score is not None and candidate.keyword_score is not None
+
+
+def test_postgres_index_coverage_and_incompatible_vectors(postgres):
+    embedder = HashEmbeddingAdapter(dimensions=32)
+    sync(postgres, [snapshot("PostgreSQL first")])
+    with Session(postgres) as session:
+        index_missing_chunks(session, REPO, embedder)
+    sync(postgres, [snapshot("PostgreSQL first"), snapshot("PostgreSQL second", "issue:2")])
+    with Session(postgres) as session:
+        result = retrieve_evidence(session, REPO, "PostgreSQL", embedder)
+        assert any("1/2 active chunks" in gap for gap in result.gaps)
+        assert len(result.candidates) == 2
+        with pytest.raises(ModelError, match="incompatible"):
+            retrieve_evidence(session, REPO, "PostgreSQL", HashEmbeddingAdapter(dimensions=16))
+        assert index_missing_chunks(session, REPO, embedder) == 1
+        session.execute(update(ChunkEmbedding).values(embedding=[1.0] * 8))
+        session.commit()
+        # Stored metadata still says 32; catch physical vector corruption before <=>.
+        with pytest.raises(ModelError, match="Stored embedding dimension mismatch"):
+            retrieve_evidence(session, REPO, "PostgreSQL", embedder)

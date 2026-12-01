@@ -16,6 +16,7 @@ class Settings(BaseSettings):
 
     embedding_provider: Literal["none", "deterministic", "openai_compatible"] = "none"
     embedding_model: str = "hash-v1"
+    embedding_index_namespace: str = Field(default="", max_length=32, pattern=r"^[A-Za-z0-9_.-]*$")
     embedding_dimensions: int = Field(default=128, ge=8, le=4096)
     embedding_base_url: str = "https://api.openai.com/v1"
     embedding_api_key: SecretStr = SecretStr("")

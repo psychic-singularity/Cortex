@@ -1,8 +1,11 @@
+import pytest
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from cortex.indexing import index_missing_chunks
-from cortex.models import HashEmbeddingAdapter
+from cortex.models import HashEmbeddingAdapter, ModelError
 from cortex.retrieval import retrieve_evidence
+from cortex.storage import ChunkEmbedding, EmbeddingIndex
 from tests.test_ingestion import REPO, snapshot, sync
 
 
@@ -71,3 +74,63 @@ def test_retrieval_reports_missing_embeddings_gap(engine):
         result = retrieve_evidence(session, REPO, "PostgreSQL", embedder=embedder)
         assert len(result.candidates) == 1
         assert any("No chunk embeddings indexed" in g for g in result.gaps)
+
+
+def test_partial_index_coverage_is_visible_and_backfill_repairs_it(engine):
+    sync(engine, [snapshot("PostgreSQL first")])
+    embedder = HashEmbeddingAdapter(dimensions=16)
+    with Session(engine) as session:
+        index_missing_chunks(session, REPO, embedder)
+    sync(engine, [snapshot("PostgreSQL first"), snapshot("PostgreSQL second", "issue:2")])
+    with Session(engine) as session:
+        partial = retrieve_evidence(session, REPO, "PostgreSQL", embedder)
+        assert any("1/2 active chunks" in gap for gap in partial.gaps)
+        assert len(partial.candidates) == 2  # Keyword retrieval still covers unembedded evidence.
+        assert index_missing_chunks(session, REPO, embedder) == 1
+        complete = retrieve_evidence(session, REPO, "PostgreSQL", embedder)
+        assert not any("Partial embedding coverage" in gap for gap in complete.gaps)
+
+
+@pytest.mark.parametrize("value", [None, [], [[0.1] * 4], [[float("inf")] * 16]])
+def test_query_vectors_from_custom_adapters_are_validated(engine, value):
+    class InvalidQuery(HashEmbeddingAdapter):
+        def embed(self, texts):
+            return value
+
+    with Session(engine) as session:
+        with pytest.raises(ModelError):
+            retrieve_evidence(session, REPO, "PostgreSQL", InvalidQuery(dimensions=16))
+
+
+@pytest.mark.parametrize("corruption", ["dimensions", "vector", "identity", "legacy"])
+def test_incompatible_indexes_fail_before_distance_query(engine, corruption):
+    sync(engine, [snapshot("PostgreSQL")])
+    embedder = HashEmbeddingAdapter(dimensions=16)
+    with Session(engine) as session:
+        index_missing_chunks(session, REPO, embedder)
+        embedding = session.scalar(select(ChunkEmbedding))
+        if corruption == "dimensions":
+            embedding.dimensions = 32
+        elif corruption == "vector":
+            embedding.embedding = [1.0] * 8
+        elif corruption == "identity":
+            embedder.index_identity = "changed-provider"
+        else:
+            session.delete(session.get(EmbeddingIndex, embedder.model_id))
+        session.commit()
+        with pytest.raises(ModelError):
+            retrieve_evidence(session, REPO, "PostgreSQL", embedder)
+
+
+def test_zero_query_vector_uses_keyword_fallback(engine):
+    class ZeroQuery(HashEmbeddingAdapter):
+        def embed(self, texts):
+            return [[0.0] * self.dimensions for _ in texts]
+
+    sync(engine, [snapshot("PostgreSQL")])
+    embedder = ZeroQuery(dimensions=16)
+    with Session(engine) as session:
+        index_missing_chunks(session, REPO, embedder)
+        result = retrieve_evidence(session, REPO, "PostgreSQL", embedder)
+        assert result.candidates[0].methods == ("keyword",)
+        assert any("Query embedding is zero" in gap for gap in result.gaps)

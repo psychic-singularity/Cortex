@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -207,16 +208,25 @@ class OpenAICompatibleEmbeddingAdapter:
         api_key: str = "",
         timeout: float = 30.0,
         client: httpx.Client | None = None,
+        index_namespace: str = "",
     ):
-        self.model_id = model_id
+        self.provider_model = model_id
+        self.model_id = f"{index_namespace}:{model_id}" if index_namespace else model_id
+        if len(self.model_id) > 128:
+            raise ValueError("Embedding index model ID exceeds 128 characters")
         self.dimensions = dimensions
-        self.index_identity = "openai_compatible:" + base_url.rstrip("/")
         self._owns_client = client is None
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.client = client or httpx.Client(
             base_url=base_url.rstrip("/"),
             headers=headers,
             timeout=timeout,
+        )
+        endpoint = urlsplit(str(self.client.base_url))
+        # Endpoint credentials, query parameters and API keys are not index identity.
+        host = endpoint.netloc.rsplit("@", 1)[-1]
+        self.index_identity = (
+            f"openai_compatible:{endpoint.scheme}://{host}{endpoint.path.rstrip('/')}"
         )
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
@@ -226,7 +236,7 @@ class OpenAICompatibleEmbeddingAdapter:
             response = self.client.post(
                 "/embeddings",
                 json={
-                    "model": self.model_id,
+                    "model": self.provider_model,
                     "input": list(texts),
                     "dimensions": self.dimensions,
                 },
@@ -308,12 +318,18 @@ def build_embedder(settings: Settings) -> EmbeddingAdapter | None:
     if settings.embedding_provider == "none":
         return None
     if settings.embedding_provider == "deterministic":
-        return HashEmbeddingAdapter(settings.embedding_model, settings.embedding_dimensions)
+        model_id = settings.embedding_model
+        if settings.embedding_index_namespace:
+            model_id = f"{settings.embedding_index_namespace}:{model_id}"
+        if len(model_id) > 128:
+            raise ValueError("Embedding index model ID exceeds 128 characters")
+        return HashEmbeddingAdapter(model_id, settings.embedding_dimensions)
     return OpenAICompatibleEmbeddingAdapter(
         model_id=settings.embedding_model,
         dimensions=settings.embedding_dimensions,
         base_url=settings.embedding_base_url,
         api_key=settings.embedding_api_key.get_secret_value(),
+        index_namespace=settings.embedding_index_namespace,
     )
 
 

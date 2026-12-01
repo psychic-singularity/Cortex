@@ -18,6 +18,7 @@ from cortex.models import (
     build_embedder,
     build_evidence_prompt,
     build_generator,
+    embedding_identity,
     parse_generated_json,
 )
 from cortex.storage import Chunk, ChunkEmbedding, Revision, Source
@@ -91,6 +92,36 @@ def test_duplicate_embedding_indices_are_rejected():
         )
         with pytest.raises(ModelError, match="indices invalid"):
             adapter.embed(["first", "second"])
+
+
+def test_index_namespace_preserves_upstream_model_and_identity_excludes_api_keys():
+    def handler(request):
+        assert json.loads(request.content)["model"] == "provider-model"
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0] * 8}]})
+
+    with httpx.Client(
+        base_url="https://provider.invalid/v1", transport=httpx.MockTransport(handler)
+    ) as client:
+        adapter = OpenAICompatibleEmbeddingAdapter(
+            "provider-model", 8, "https://unused.invalid", client=client, index_namespace="rebuild1"
+        )
+        assert adapter.model_id == "rebuild1:provider-model"
+        assert adapter.embed(["text"]) == [[1.0] * 8]
+        with OpenAICompatibleEmbeddingAdapter(
+            "provider-model",
+            8,
+            "https://provider.invalid/v1",
+            api_key="different",
+            index_namespace="rebuild1",
+        ).client as other_client:
+            other = OpenAICompatibleEmbeddingAdapter(
+                "provider-model",
+                8,
+                "https://provider.invalid/v1",
+                client=other_client,
+                index_namespace="rebuild1",
+            )
+            assert embedding_identity(other) == embedding_identity(adapter)
 
 
 @pytest.mark.parametrize("content", [None, [], {}, 42])

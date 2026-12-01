@@ -5,7 +5,8 @@ from datetime import datetime
 from sqlalchemy import Float, func, select
 from sqlalchemy.orm import Session
 
-from cortex.models import EmbeddingAdapter, tokenize_terms
+from cortex.indexing import ensure_embedding_index
+from cortex.models import EmbeddingAdapter, ModelError, tokenize_terms, validate_embeddings
 from cortex.storage import Chunk, ChunkEmbedding, Revision, Source, SyncJob
 
 _STOPWORDS = frozenset(
@@ -111,23 +112,14 @@ def _dense_candidates(
     limit: int,
 ) -> tuple[list[tuple[Chunk, Revision, Source, float]], list[str]]:
     gaps: list[str] = []
-    query_vec = embedder.embed([question])[0]
-    if math.sqrt(sum(v * v for v in query_vec)) == 0.0:
-        return [], gaps
-
-    active_chunks_exist = session.scalar(
-        select(Chunk.id)
-        .join(Revision, Chunk.revision_id == Revision.id)
-        .join(Source, Revision.id == Source.current_revision_id)
-        .where(
-            Source.repository == repository,
-            Source.withdrawn.is_(False),
-            Revision.deleted.is_(False),
-        )
-        .limit(1)
+    ensure_embedding_index(session, embedder)
+    query_vec = validate_embeddings(embedder.embed([question]), 1, embedder.dimensions)[0]
+    active_count = session.scalar(
+        select(func.count()).select_from(_active_chunk_query(repository).subquery())
     )
-    has_embeddings = session.scalar(
-        select(ChunkEmbedding.id)
+    indexed_count = session.scalar(
+        select(func.count())
+        .select_from(ChunkEmbedding)
         .join(Chunk, ChunkEmbedding.chunk_id == Chunk.id)
         .join(Revision, Chunk.revision_id == Revision.id)
         .join(Source, Revision.id == Source.current_revision_id)
@@ -137,16 +129,32 @@ def _dense_candidates(
             Revision.deleted.is_(False),
             ChunkEmbedding.embedding_model == embedder.model_id,
         )
-        .limit(1)
     )
-    if active_chunks_exist is not None and has_embeddings is None:
+    if active_count and not indexed_count:
         gaps.append(
             f"No chunk embeddings indexed for model {embedder.model_id}; dense search skipped."
         )
         return [], gaps
-
+    if indexed_count < active_count:
+        gaps.append(
+            f"Partial embedding coverage for model {embedder.model_id}: "
+            f"{indexed_count}/{active_count} active chunks indexed."
+        )
+    if not any(query_vec):
+        gaps.append("Query embedding is zero; dense search skipped.")
+        return [], gaps
     dialect = session.bind.dialect.name if session.bind is not None else ""
     if dialect == "postgresql":
+        bad_vector = session.scalar(
+            select(ChunkEmbedding.id)
+            .where(
+                ChunkEmbedding.embedding_model == embedder.model_id,
+                func.vector_dims(ChunkEmbedding.embedding) != embedder.dimensions,
+            )
+            .limit(1)
+        )
+        if bad_vector is not None:
+            raise ModelError("Stored embedding dimension mismatch")
         distance = ChunkEmbedding.embedding.op("<=>", return_type=Float)(query_vec)
         rows = session.execute(
             select(Chunk, Revision, Source, (1.0 - distance).label("dense_score"))
@@ -182,7 +190,8 @@ def _dense_candidates(
     ).all()
     scored: list[tuple[Chunk, Revision, Source, float]] = []
     for chunk, rev, src, vector in rows:
-        sim = _cosine_similarity(query_vec, list(vector))
+        vector = validate_embeddings([vector], 1, embedder.dimensions)[0]
+        sim = _cosine_similarity(query_vec, vector)
         if math.isfinite(sim) and sim > 0.0:
             scored.append((chunk, rev, src, sim))
     scored.sort(key=lambda item: (-item[3], item[0].id))

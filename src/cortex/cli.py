@@ -87,6 +87,8 @@ def main():
                     indent=2,
                 )
             )
+        except ModelError as exc:
+            raise SystemExit(str(exc)) from None
         finally:
             _close_if_supported(embedder)
         return

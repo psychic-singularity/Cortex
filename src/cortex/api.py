@@ -113,7 +113,7 @@ def create_app(
             with engine.connect() as connection:
                 connection.execute(text("SELECT id FROM sync_job LIMIT 1"))
                 version = connection.scalar(text("SELECT version_num FROM alembic_version"))
-                if version != "0003":
+                if version != "0004":
                     raise HTTPException(503, "Database schema needs migration")
         except SQLAlchemyError:
             raise HTTPException(503, "Database unavailable or migrations missing") from None
