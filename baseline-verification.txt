@@ -1,0 +1,42 @@
+Phase 2 baseline verification — 2026-12-01 (Asia/Calcutta)
+
+Scope: environment recovery and verification. README unchanged. No provider calls,
+application feature changes, dependency lock changes, or remote publishing.
+
+Reproduce:
+  powershell -File scripts/bootstrap.ps1
+  docker compose up -d db --wait
+  powershell -File scripts/verify-baseline.ps1
+
+Requirements: uv, Docker Desktop running Linux containers, network for bootstrap,
+and PostgreSQL role with CREATE DATABASE for the isolated migration lifecycle test.
+Default development DB is the project's loopback PostgreSQL on port 55432.
+The integration suite recreates cortex_test; use a disposable development database.
+
+Environment:
+  CPython 3.12.14, workspace-local uv installation
+  Locked dependencies from existing uv.lock (unchanged)
+  PostgreSQL 17.12, pgvector 0.8.7, compose-pinned pg17 image
+
+Results:
+  bootstrap: PASS
+  existing development DB migration: 0002 -> 0003, PASS
+  alembic check: PASS, no new upgrade operations
+  original non-PostgreSQL suite: 29 passed, 3 deselected
+  original PostgreSQL suite: 3 passed, 29 deselected
+  new migration lifecycle test: PASS
+    isolated generated database; base -> 0002 -> head
+    repeated head upgrade; downgrade to 0002; re-upgrade to head
+    source/revision counts retained across migration changes
+    pgvector extension, embedding table, FTS index checked
+  Ruff lint: PASS; format: 28 files already formatted
+  combined verify-baseline.ps1: PASS, 33 tests passed, 1 deprecation warning
+  CLI help and git diff --check: PASS
+
+Known limitations:
+  Fixture generators and deterministic embeddings validate pipeline mechanics.
+  Live GitHub/provider behavior and answer quality are not benchmarked.
+  Temporal state, conflicts, and graph expansion remain planned.
+  FastAPI/Starlette emits an httpx TestClient deprecation warning; no dependency
+  changes made in this environment verification task.
+  Most supporting docs remain local and ignored under the existing Git policy.
