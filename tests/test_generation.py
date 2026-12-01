@@ -1,9 +1,11 @@
 import pytest
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from cortex.generation import INSUFFICIENT_EVIDENCE_ANSWER, answer_question
 from cortex.indexing import index_missing_chunks
 from cortex.models import GeneratedAnswer, GeneratedCitation, HashEmbeddingAdapter
+from cortex.storage import Chunk, Revision
 from tests.test_ingestion import REPO, snapshot, sync
 
 
@@ -142,3 +144,43 @@ def test_answer_question_rejects_ungrounded_or_empty_retrieval(engine):
         assert rejected.sufficient_evidence is False
         assert rejected.answer == INSUFFICIENT_EVIDENCE_ANSWER
         assert rejected.citations == []
+
+
+def test_quote_offsets_are_revision_relative_unicode_spans(engine):
+    quote = "PostgreSQL supports transactions."
+    source_text = "🧠 e\u0301 " * 500 + f"\n\n{quote} More context. {quote}"
+    sync(engine, [snapshot(source_text)])
+    generator = FakeGenerator(
+        GeneratedAnswer("Transactions [E1].", True, [GeneratedCitation("E1", f"  {quote}  ")])
+    )
+    with Session(engine) as session:
+        result = answer_question(session, REPO, "PostgreSQL", generator)
+        assert result.sufficient_evidence
+        citation = result.citations[0]
+        revision = session.get(Revision, citation.revision_id)
+        chunk = session.get(Chunk, citation.chunk_id)
+        assert citation.start_offset == chunk.start_offset > 0
+        assert citation.end_offset == chunk.end_offset
+        assert revision.text[citation.start_offset : citation.end_offset] == chunk.text
+        assert revision.text[citation.quote_start_offset : citation.quote_end_offset] == quote
+        assert citation.quote_start_offset == source_text.index(quote)
+        assert citation.quote_end_offset == source_text.index(quote) + len(quote)
+        assert citation.quote_start_offset > citation.start_offset
+        assert citation.quote_end_offset < citation.end_offset
+
+
+def test_quote_in_corrupted_chunk_cannot_support_answer(engine):
+    sync(engine, [snapshot("Atlas uses PostgreSQL.")])
+    with Session(engine) as session:
+        chunk = session.scalar(select(Chunk))
+        chunk.text = "Fabricated PostgreSQL evidence."
+        session.commit()
+        generator = FakeGenerator(
+            GeneratedAnswer(
+                "PostgreSQL [E1].", True, [GeneratedCitation("E1", "Fabricated PostgreSQL")]
+            )
+        )
+        result = answer_question(session, REPO, "PostgreSQL", generator)
+    assert not result.sufficient_evidence
+    assert result.answer == INSUFFICIENT_EVIDENCE_ANSWER
+    assert result.citations == []

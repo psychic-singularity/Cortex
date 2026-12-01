@@ -1,10 +1,12 @@
 import re
 from dataclasses import dataclass
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from cortex.models import EmbeddingAdapter, EvidenceItem, GeneratorAdapter
 from cortex.retrieval import RetrievedCandidate, retrieve_evidence
+from cortex.storage import Revision
 
 INSUFFICIENT_EVIDENCE_ANSWER = (
     "Insufficient evidence in the indexed repository snapshots to answer this question."
@@ -32,6 +34,8 @@ class Citation:
     commit_sha: str | None
     start_offset: int
     end_offset: int
+    quote_start_offset: int
+    quote_end_offset: int
     quote: str
 
 
@@ -101,6 +105,14 @@ def answer_question(
 
     evidence_items, by_id = _to_evidence_items(retrieval.candidates)
     generated = generator.generate(question.strip(), evidence_items)
+    revisions = {
+        revision.id: revision
+        for revision in session.scalars(
+            select(Revision)
+            .where(Revision.id.in_({item.revision_id for item in evidence_items}))
+            .execution_options(populate_existing=True)
+        )
+    }
 
     verified_citations: list[Citation] = []
     seen_citations: set[tuple[str, str]] = set()
@@ -113,6 +125,19 @@ def answer_question(
         item, candidate = matched
         quote = raw_citation.quote.strip()
         if not quote or quote not in item.text:
+            invalid_citation = True
+            continue
+        revision = revisions.get(candidate.revision_id)
+        # Existing offsets describe the chunk. Quote offsets are absolute Unicode
+        # positions in its revision; repeated quotes use the first match in the chunk.
+        quote_start = candidate.start_offset + item.text.index(quote)
+        quote_end = quote_start + len(quote)
+        if (
+            revision is None
+            or not 0 <= candidate.start_offset <= candidate.end_offset <= len(revision.text)
+            or revision.text[candidate.start_offset : candidate.end_offset] != item.text
+            or revision.text[quote_start:quote_end] != quote
+        ):
             invalid_citation = True
             continue
         dedupe_key = (candidate.chunk_id, quote)
@@ -130,6 +155,8 @@ def answer_question(
                 commit_sha=candidate.commit_sha,
                 start_offset=candidate.start_offset,
                 end_offset=candidate.end_offset,
+                quote_start_offset=quote_start,
+                quote_end_offset=quote_end,
                 quote=quote,
             )
         )

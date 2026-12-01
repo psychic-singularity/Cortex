@@ -61,6 +61,8 @@ class CitationView(BaseModel):
     commit_sha: str | None
     start_offset: int
     end_offset: int
+    quote_start_offset: int
+    quote_end_offset: int
     quote: str
 
 

@@ -10,6 +10,7 @@ from cortex.config import Settings
 from cortex.generation import INSUFFICIENT_EVIDENCE_ANSWER
 from cortex.indexing import index_missing_chunks
 from cortex.models import GeneratedAnswer, GeneratedCitation, HashEmbeddingAdapter, ModelError
+from cortex.storage import Revision
 from tests.test_ingestion import snapshot, sync
 
 
@@ -74,7 +75,8 @@ def test_enqueue_poll_and_missing_job(engine):
 
 
 def test_query_endpoint_returns_grounded_citations_and_errors(engine):
-    sync(engine, [snapshot("Atlas production uses PostgreSQL.", key="markdown:README.md")])
+    source_text = "🧠 Notes\n\nAtlas production uses PostgreSQL.\nAdditional context."
+    sync(engine, [snapshot(source_text, key="markdown:README.md")])
     embedder = HashEmbeddingAdapter(dimensions=32)
     with Session(engine) as session:
         index_missing_chunks(session, "test/cortex", embedder)
@@ -89,6 +91,17 @@ def test_query_endpoint_returns_grounded_citations_and_errors(engine):
         assert body["answer"] == "Atlas uses PostgreSQL [E1]."
         assert len(body["citations"]) == 1
         assert body["citations"][0]["source_key"] == "markdown:README.md"
+        citation = body["citations"][0]
+        with Session(engine) as session:
+            revision = session.get(Revision, citation["revision_id"])
+            assert (
+                revision.text[citation["quote_start_offset"] : citation["quote_end_offset"]]
+                == citation["quote"]
+            )
+        assert citation["start_offset"] == 0
+        assert citation["end_offset"] == len(source_text)
+        assert citation["quote_start_offset"] == source_text.index(citation["quote"])
+        assert citation["quote_end_offset"] < citation["end_offset"]
         assert body["generator_model"] == "stub-gen-v1"
 
         unsupported = client.post("/query", json={"question": "Does Atlas use Cassandra?"})
