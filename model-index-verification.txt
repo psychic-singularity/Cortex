@@ -1,0 +1,56 @@
+﻿P0.3 model and embedding index hardening — 2026-12-01 (Asia/Calcutta)
+
+Completed:
+- Embedding provider payload shape/count/index validation. Indices must be unique
+  contiguous integers; booleans and string indices are rejected. Out-of-order
+  valid responses are reordered. Model errors omit raw content and credentials.
+- Shared document/query vector validation applies to custom adapters as well:
+  exact batch count/dimensions, numeric components, finite float32-range values.
+- Generator nontext output and malformed JSON are sanitized ModelError failures.
+- Migration 0004 adds embedding_index: model ID, dimensions, identity SHA-256.
+  The identity binds adapter/endpoint, effective model ID and dimensions. API keys
+  and endpoint credentials/query strings are excluded. Atomic registration checks
+  prevent a model ID being reused for another identity/dimension setting.
+- Indexing/query reject legacy unregistered vectors rather than guessing identity.
+  Existing evidence and embedding rows are preserved. New namespace provides a
+  separate effective index ID without changing the upstream provider model name.
+- Active embedding coverage gaps report indexed/total counts. Keyword search
+  remains available for unembedded chunks. Zero query vectors skip dense search.
+- PostgreSQL physical vector dimensions are checked before cosine distance;
+  stored metadata dimensions are checked against registry. SQLite test vectors
+  are validated before similarity computation. Invalid batch sizes rejected.
+- API readiness requires migration 0004; CLI index failures use sanitized errors.
+
+Upgrade/rebuild (PowerShell):
+  .\.venv\Scripts\alembic.exe upgrade head
+  # For legacy/incompatible data, edit .env with a fresh namespace:
+  # CORTEX_EMBEDDING_INDEX_NAMESPACE=rebuild1
+  # Preserve CORTEX_EMBEDDING_MODEL as the provider's actual model name.
+  # Restart any API/worker using changed settings, then:
+  .\.venv\Scripts\cortex.exe index
+  # Default embeddings remain disabled; configure an adapter before indexing.
+  # Old indexes remain stored, with no destructive reset or automatic adoption.
+
+Verification:
+  scripts/verify-baseline.ps1 — PASS, 95 tests, no skips.
+  Includes 5 PostgreSQL cases: migration lifecycle, persistence/locks, retry,
+  vector/FTS retrieval, and partial coverage/incompatible physical vectors.
+  Ruff lint and format (29 files): PASS.
+  Existing DB upgrade 0003 -> 0004 and Alembic check: PASS, no schema drift.
+  Isolated fresh migration lifecycle/repeated upgrade/downgrade/re-upgrade: PASS.
+  Legacy embedding row retained across 0003 -> 0004 without invented identity.
+  CLI help and git diff --check: PASS.
+  One existing Starlette/httpx TestClient deprecation warning.
+
+Commits:
+  434396e Validate model payload shapes indices and finite vectors
+  1b21d87 Enforce embedding index identity and report partial coverage
+
+Limits:
+  Provider changes hidden behind the same endpoint/model name cannot be detected
+  by configuration identity. Pin model revisions where possible; bump namespace
+  when changing the embedding space. Custom adapters should supply index_identity
+  for algorithm/configuration revisions (fallback is qualified adapter class).
+  No live GitHub/model quality benchmark run. No dependency lock/README changes.
+  Supporting Markdown stays local under existing ignore policy. No remote push.
+  Next planned scope is P0.4: report latest sync attempts/failures and freshness.
