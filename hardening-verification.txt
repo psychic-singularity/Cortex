@@ -1,0 +1,41 @@
+﻿P0.2 API and citation hardening — 2026-12-01 (Asia/Calcutta)
+
+Scope completed:
+  QueryRequest rejects extra fields, including unsupported historical dates (422).
+  Inline [E1] references and validated citation IDs must agree in both directions.
+  Any invalid citation ID/quote prevents a sufficient answer; valid duplicates dedupe.
+  Malformed provider citation entries raise sanitized ModelError (API 502).
+  Canonical adjacent markers accepted; grouped/lowercase/truncated markers rejected.
+  Existing start_offset/end_offset remain chunk positions.
+  Additive quote_start_offset/quote_end_offset identify exact revision text.
+  Positions use half-open Python Unicode character offsets, first match in chunk.
+  Missing/inconsistent stored revision text cannot support a cited answer.
+
+Implementation commits:
+  2bb43e5 Reject unsupported query fields before processing
+  a333fc3 Fail closed on inconsistent answer citation references
+  68b62ac Return revision-verified Unicode quote offsets
+
+Final verification:
+  Command: powershell -File scripts/verify-baseline.ps1
+  PASS: 55 tests, no skips (includes four real PostgreSQL/migration cases).
+  PASS: Ruff lint; format check (28 files).
+  PASS: Alembic upgrade/head (0003) and schema drift check.
+  PASS: CLI help and git diff --check.
+  One pre-existing Starlette/httpx TestClient deprecation warning.
+
+Regressions cover extra/null date fields, request typos, invalid/missing/orphan
+references, mixed valid/invalid quotes and IDs, duplicate/multiple quotes,
+malformed citation payloads, Unicode and nonzero chunk positions, repeated quote
+selection, corrupted chunk content, and API offset serialization.
+
+Limits:
+  Reference/quote validation does not prove semantic support for every assertion.
+  Brackets starting E/e are reserved for canonical evidence markers.
+  Existing whitespace trimming around supplied quotes is preserved.
+  No live GitHub/model quality evaluation performed.
+  No migration/dependency/README changes. Most supporting Markdown remains local
+  and ignored under the existing policy. No remote pushes.
+
+Next: P0.3 model/index compatibility, then P0.4 sync freshness, followed by the
+reference quality evaluation before temporal implementation.
