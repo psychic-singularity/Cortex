@@ -36,6 +36,8 @@ class JobView(BaseModel):
 
 
 class QueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     question: str
     top_k: int | None = Field(default=None, ge=1, le=50)
 

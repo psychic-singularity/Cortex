@@ -1,5 +1,6 @@
 from datetime import datetime
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -26,6 +27,26 @@ class _StubGenerator:
             sufficient_evidence=True,
             citations=[GeneratedCitation("E1", "Atlas production uses PostgreSQL.")],
         )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"valid_at": "2026-03-25T12:00:00Z"},
+        {"known_at": "2026-03-25T12:00:00Z"},
+        {"valid_at": None, "known_at": None},
+        {"topk": 3},
+    ],
+)
+def test_query_rejects_unknown_fields_before_processing(engine, extra):
+    # No configured generator: reaching the handler would return 503, not 422.
+    app = create_app(Settings(llm_provider="none", embedding_provider="none"), engine)
+    with TestClient(app) as client:
+        response = client.post("/query", json={"question": "What DB?", **extra})
+    assert response.status_code == 422
+    errors = response.json()["detail"]
+    assert {error["loc"][-1] for error in errors} == set(extra)
+    assert all(error["type"] == "extra_forbidden" for error in errors)
 
 
 def test_enqueue_poll_and_missing_job(engine):
