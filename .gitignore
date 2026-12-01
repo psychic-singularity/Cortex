@@ -1,5 +1,8 @@
 .env
 .venv/
+.uv-cache/
+.uv-python/
+.uv-bin/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
