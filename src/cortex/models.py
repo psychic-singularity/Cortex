@@ -16,6 +16,39 @@ class ModelError(RuntimeError):
     """Sanitized adapter failure that never echoes credentials or raw prompts."""
 
 
+def validate_embeddings(value, count: int, dimensions: int) -> list[list[float]]:
+    """Validate adapters at both ingestion and query boundaries, including custom adapters."""
+    if not isinstance(value, (list, tuple)) or len(value) != count:
+        raise ModelError("Embedding response count mismatch")
+    vectors = []
+    for vector in value:
+        if not isinstance(vector, (list, tuple)) or len(vector) != dimensions:
+            raise ModelError("Embedding dimension mismatch")
+        normalized = []
+        for number in vector:
+            if type(number) not in (int, float):
+                raise ModelError("Embedding vector contains invalid values")
+            try:
+                number = float(number)
+            except (ValueError, OverflowError):
+                raise ModelError("Embedding vector contains invalid values") from None
+            # pgvector stores float32 components; reject values PostgreSQL cannot store.
+            if not math.isfinite(number) or abs(number) > 3.4028234663852886e38:
+                raise ModelError("Embedding vector contains invalid values")
+            normalized.append(number)
+        vectors.append(normalized)
+    return vectors
+
+
+def embedding_identity(embedder) -> str:
+    """A stable compatibility signature, excluding credentials and repository content."""
+    identity = getattr(embedder, "index_identity", None)
+    if identity is None:
+        identity = f"{type(embedder).__module__}.{type(embedder).__qualname__}"
+    payload = json.dumps([identity, embedder.model_id, embedder.dimensions], sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class EvidenceItem:
     evidence_id: str
@@ -127,6 +160,8 @@ def build_evidence_prompt(question: str, evidence: Sequence[EvidenceItem]) -> li
 
 
 def parse_generated_json(raw_content: str) -> GeneratedAnswer:
+    if not isinstance(raw_content, str):
+        raise ModelError("Generator response content invalid")
     text = raw_content.strip()
     if text.startswith("```"):
         lines = text.splitlines()
@@ -134,8 +169,8 @@ def parse_generated_json(raw_content: str) -> GeneratedAnswer:
             text = "\n".join(lines[1:-1]).strip()
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ModelError("Generator returned invalid JSON") from exc
+    except (ValueError, RecursionError):
+        raise ModelError("Generator returned invalid JSON") from None
     if not isinstance(payload, dict):
         raise ModelError("Generator JSON must be an object")
     sufficient = payload.get("sufficient_evidence")
@@ -175,6 +210,7 @@ class OpenAICompatibleEmbeddingAdapter:
     ):
         self.model_id = model_id
         self.dimensions = dimensions
+        self.index_identity = "openai_compatible:" + base_url.rstrip("/")
         self._owns_client = client is None
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.client = client or httpx.Client(
@@ -197,25 +233,24 @@ class OpenAICompatibleEmbeddingAdapter:
             )
             response.raise_for_status()
             data = response.json()["data"]
+            if not isinstance(data, list) or len(data) != len(texts):
+                raise ModelError("Embedding response count mismatch")
+            if any(
+                not isinstance(item, dict) or type(item.get("index")) is not int for item in data
+            ):
+                raise ModelError("Embedding response indices invalid")
+            if sorted(item["index"] for item in data) != list(range(len(texts))):
+                raise ModelError("Embedding response indices invalid")
+            ordered = sorted(data, key=lambda item: item["index"])
+            return validate_embeddings(
+                [item["embedding"] for item in ordered], len(texts), self.dimensions
+            )
         except httpx.HTTPStatusError as exc:
             raise ModelError(f"Embedding HTTP {exc.response.status_code}") from None
         except httpx.HTTPError:
             raise ModelError("Embedding request failed") from None
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, RecursionError):
             raise ModelError("Embedding response payload invalid") from None
-
-        ordered = sorted(data, key=lambda item: item["index"])
-        vectors: list[list[float]] = []
-        for item in ordered:
-            vec = [float(x) for x in item["embedding"]]
-            if len(vec) != self.dimensions:
-                raise ModelError(
-                    f"Embedding dimension mismatch: expected {self.dimensions}, got {len(vec)}"
-                )
-            vectors.append(vec)
-        if len(vectors) != len(texts):
-            raise ModelError("Embedding response count mismatch")
-        return vectors
 
     def close(self):
         if self._owns_client:
@@ -260,7 +295,7 @@ class OpenAICompatibleGeneratorAdapter:
             raise ModelError(f"Generator HTTP {exc.response.status_code}") from None
         except httpx.HTTPError:
             raise ModelError("Generator request failed") from None
-        except (KeyError, IndexError, TypeError, ValueError):
+        except (KeyError, IndexError, TypeError, ValueError, RecursionError):
             raise ModelError("Generator response payload invalid") from None
         return parse_generated_json(content)
 

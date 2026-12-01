@@ -34,6 +34,82 @@ def test_malformed_citation_entries_are_not_silently_discarded(entry):
         parse_generated_json(json.dumps(payload))
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {"data": None},
+        {"data": [None]},
+        {"data": [{"index": True, "embedding": [1.0] * 8}]},
+        {"data": [{"index": 1, "embedding": [1.0] * 8}]},
+        {"data": [{"index": "0", "embedding": [1.0] * 8}]},
+        {"data": [{"index": 0}]},
+        {"data": [{"index": 0, "embedding": "secret-value"}]},
+        {"data": [{"index": 0, "embedding": [True] * 8}]},
+        {"data": [{"index": 0, "embedding": ["secret-value"] * 8}]},
+        {"data": [{"index": 0, "embedding": [1e39] * 8}]},
+    ],
+)
+def test_embedding_payload_errors_are_sanitized(payload):
+    client = httpx.Client(
+        base_url="https://provider.invalid",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
+    )
+    with client:
+        adapter = OpenAICompatibleEmbeddingAdapter(
+            "model", 8, "https://provider.invalid", client=client
+        )
+        with pytest.raises(ModelError) as error:
+            adapter.embed(["private repository text"])
+    assert "secret-value" not in str(error.value)
+    assert "private repository text" not in str(error.value)
+    assert error.value.__cause__ is None
+
+
+@pytest.mark.parametrize("component", ["NaN", "Infinity", "-Infinity"])
+def test_nonfinite_provider_vectors_are_rejected(component):
+    payload = '{"data":[{"index":0,"embedding":[' + ",".join([component] * 8) + "]}]}"
+    with httpx.Client(
+        base_url="https://provider.invalid",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, text=payload)),
+    ) as client:
+        adapter = OpenAICompatibleEmbeddingAdapter(
+            "model", 8, "https://provider.invalid", client=client
+        )
+        with pytest.raises(ModelError, match="invalid values"):
+            adapter.embed(["text"])
+
+
+def test_duplicate_embedding_indices_are_rejected():
+    payload = {"data": [{"index": 0, "embedding": [1.0] * 8}] * 2}
+    with httpx.Client(
+        base_url="https://provider.invalid",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
+    ) as client:
+        adapter = OpenAICompatibleEmbeddingAdapter(
+            "model", 8, "https://provider.invalid", client=client
+        )
+        with pytest.raises(ModelError, match="indices invalid"):
+            adapter.embed(["first", "second"])
+
+
+@pytest.mark.parametrize("content", [None, [], {}, 42])
+def test_generator_rejects_nontext_content(content):
+    with httpx.Client(
+        base_url="https://provider.invalid",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, json={"choices": [{"message": {"content": content}}]}
+            )
+        ),
+    ) as client:
+        adapter = OpenAICompatibleGeneratorAdapter(
+            "model", "https://provider.invalid", client=client
+        )
+        with pytest.raises(ModelError, match="content invalid"):
+            adapter.generate("question", [])
+
+
 def test_settings_validation_and_adapter_builders():
     settings = Settings(
         embedding_provider="deterministic",
